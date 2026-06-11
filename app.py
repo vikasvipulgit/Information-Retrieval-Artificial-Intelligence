@@ -4,6 +4,22 @@ from collections import defaultdict, Counter
 
 import streamlit as st
 
+# ── optional NLTK (stemming / lemmatization) ──────────────────────────────────
+try:
+    from nltk.stem import PorterStemmer as _PS, WordNetLemmatizer as _WNL
+    import nltk
+    for _pkg in ("wordnet", "averaged_perceptron_tagger", "omw-1.4"):
+        try:
+            nltk.data.find(f"corpora/{_pkg}" if _pkg != "averaged_perceptron_tagger"
+                           else f"taggers/{_pkg}")
+        except LookupError:
+            nltk.download(_pkg, quiet=True)
+    _stemmer = _PS()
+    _lemmatizer = _WNL()
+    NLTK_OK = True
+except Exception:
+    NLTK_OK = False
+
 # ── page config ──────────────────────────────────────────────────────────────
 st.set_page_config(page_title="Information Retrieval System", layout="wide")
 st.title("Information Retrieval System")
@@ -22,45 +38,85 @@ STOP_WORDS = set(
     "they them their what which who this that these those am".split()
 )
 
-# ── simple Porter-like stemmer suffix rules ───────────────────────────────────
-_SUFFIX_RULES = [
-    ("ational", "ate"), ("tional", "tion"), ("enci", "ence"), ("anci", "ance"),
-    ("izer", "ize"), ("ising", "ise"), ("izing", "ize"), ("ational", "ate"),
-    ("ation", "ate"), ("ator", "ate"), ("alism", "al"), ("iveness", "ive"),
-    ("fulness", "ful"), ("ousness", "ous"), ("aliti", "al"), ("iviti", "ive"),
-    ("biliti", "ble"), ("ies", "i"), ("ness", ""), ("ment", ""), ("able", ""),
-    ("ible", ""), ("ful", ""), ("ous", ""), ("ive", ""), ("ing", ""),
-    ("tion", "t"), ("sion", "s"), ("ed", ""), ("er", ""), ("ly", ""), ("s", ""),
-]
-
 def _stem(word):
+    if NLTK_OK:
+        return _stemmer.stem(word)
+    # fallback: simple suffix stripping
+    rules = [
+        ("ational","ate"),("tional","tion"),("enci","ence"),("anci","ance"),
+        ("izer","ize"),("izing","ize"),("ation","ate"),("ator","ate"),
+        ("alism","al"),("iveness","ive"),("fulness","ful"),("ousness","ous"),
+        ("aliti","al"),("iviti","ive"),("biliti","ble"),("ness",""),
+        ("ment",""),("able",""),("ible",""),("ing",""),("tion","t"),
+        ("sion","s"),("ed",""),("er",""),("ly",""),("ies","i"),("s",""),
+    ]
     if len(word) <= 3:
         return word
-    for suffix, replacement in _SUFFIX_RULES:
+    for suffix, rep in rules:
         if word.endswith(suffix) and len(word) - len(suffix) >= 2:
-            return word[: len(word) - len(suffix)] + replacement
+            return word[:-len(suffix)] + rep
     return word
+
+
+def _lemmatize(word):
+    if NLTK_OK:
+        return _lemmatizer.lemmatize(word)
+    # fallback: very small irregular-verb / noun dictionary
+    _irreg = {
+        "ran":"run","gone":"go","went":"go","was":"be","were":"be","is":"be",
+        "are":"be","been":"be","had":"have","has":"have","did":"do","does":"do",
+        "better":"good","best":"good","worse":"bad","worst":"bad",
+        "children":"child","mice":"mouse","feet":"foot","teeth":"tooth",
+        "geese":"goose","men":"man","women":"woman","people":"person",
+    }
+    if word in _irreg:
+        return _irreg[word]
+    for suffix, rep in [("ies","y"),("es",""),("s",""),("ing",""),("ed","")]:
+        if word.endswith(suffix) and len(word) - len(suffix) >= 3:
+            return word[:-len(suffix)] + rep
+    return word
+
+
+def _handle_hyphens(text):
+    """Replace hyphens between words with a space (splits compound words)."""
+    return re.sub(r"(?<=[a-zA-Z])-(?=[a-zA-Z])", " ", text)
 
 
 def tokenize(text):
     return re.findall(r"\b[a-zA-Z']+\b", text)
 
 
-def preprocess(text, lower=True, remove_sw=True, stem=False):
-    tokens = tokenize(text)
-    steps = {"original_tokens": list(tokens)}
+def preprocess(text, lower=True, remove_sw=True, stem=False, lemmatize=False,
+               handle_hyphens=True):
+    steps = {}
+    steps["original_tokens"] = tokenize(text)[:]
 
+    # Step 1 – hyphen handling
+    processed_text = _handle_hyphens(text) if handle_hyphens else text
+    steps["after_hyphen_handling"] = tokenize(processed_text)[:]
+
+    tokens = tokenize(processed_text)
+
+    # Step 2 – lowercase
     if lower:
         tokens = [t.lower() for t in tokens]
     steps["after_lowercase"] = list(tokens)
 
+    # Step 3 – stop-word removal
     if remove_sw:
         tokens = [t for t in tokens if t not in STOP_WORDS]
     steps["after_stopword_removal"] = list(tokens)
 
+    # Step 4 – stemming
     if stem:
         tokens = [_stem(t) for t in tokens]
     steps["after_stemming"] = list(tokens)
+
+    # Step 5 – lemmatization (applied after stemming only if both selected,
+    #           but typically used independently)
+    if lemmatize and not stem:
+        tokens = [_lemmatize(t) for t in tokens]
+    steps["after_lemmatization"] = list(tokens)
 
     steps["final_tokens"] = list(tokens)
     return tokens, steps
@@ -189,9 +245,13 @@ with st.sidebar:
     )
 
     st.header("2. Preprocessing")
+    do_hyphen = st.checkbox("Hyphen Handling", value=True)
     do_lower = st.checkbox("Lowercase", value=True)
     do_sw = st.checkbox("Remove Stop Words", value=True)
     do_stem = st.checkbox("Stemming", value=False)
+    do_lemma = st.checkbox("Lemmatization", value=False)
+    if do_stem and do_lemma:
+        st.caption("Both selected: stemming applied; lemmatization skipped.")
 
     st.header("3. Retrieval Technique")
     technique = st.selectbox("Method", ["TF-IDF / VSM", "BM25", "Boolean"])
@@ -205,26 +265,42 @@ with st.sidebar:
 #  SESSION STATE – parse & index on demand
 # ═══════════════════════════════════════════════════════════════════════════════
 if "corpus" not in st.session_state:
-    st.session_state.corpus = {}           # doc_name → raw text
-    st.session_state.doc_tokens = {}       # doc_name → final token list
-    st.session_state.preproc_steps = {}    # doc_name → step dict
+    st.session_state.corpus = {}
+    st.session_state.doc_tokens = {}
+    st.session_state.preproc_steps = {}
     st.session_state.index = {}
     st.session_state.tfidf_matrix = {}
     st.session_state.idf = {}
     st.session_state.indexed = False
+    st.session_state.stem_vs_lemma = {}   # doc_name → {stem_tokens, lemma_tokens}
 
 if uploaded_files and process_btn:
-    corpus, doc_tokens, preproc_steps = {}, {}, {}
+    corpus, doc_tokens, preproc_steps, stem_vs_lemma = {}, {}, {}, {}
     for f in uploaded_files:
         raw = f.read().decode("utf-8", errors="ignore")
         corpus[f.name] = raw
-        tokens, steps = preprocess(raw, lower=do_lower, remove_sw=do_sw, stem=do_stem)
+        tokens, steps = preprocess(raw, lower=do_lower, remove_sw=do_sw,
+                                   stem=do_stem, lemmatize=do_lemma,
+                                   handle_hyphens=do_hyphen)
         doc_tokens[f.name] = tokens
         preproc_steps[f.name] = steps
+
+        # always compute both for comparison
+        stem_toks, s_steps = preprocess(raw, lower=True, remove_sw=True,
+                                        stem=True, lemmatize=False, handle_hyphens=True)
+        lemma_toks, l_steps = preprocess(raw, lower=True, remove_sw=True,
+                                         stem=False, lemmatize=True, handle_hyphens=True)
+        stem_vs_lemma[f.name] = {
+            "stem_tokens": stem_toks,
+            "lemma_tokens": lemma_toks,
+            "stem_after_sw": s_steps["after_stopword_removal"],
+            "lemma_after_sw": l_steps["after_stopword_removal"],
+        }
 
     st.session_state.corpus = corpus
     st.session_state.doc_tokens = doc_tokens
     st.session_state.preproc_steps = preproc_steps
+    st.session_state.stem_vs_lemma = stem_vs_lemma
     st.session_state.index = build_inverted_index(doc_tokens)
     st.session_state.tfidf_matrix, st.session_state.idf = build_tfidf(doc_tokens)
     st.session_state.indexed = True
@@ -249,40 +325,135 @@ with tab_docs:
 
 # ── Tab 2: Preprocessing ──────────────────────────────────────────────────────
 with tab_pre:
-    st.subheader("Preprocessing Pipeline — Intermediate Outputs")
+    st.subheader("Text Preprocessing Pipeline")
     if not st.session_state.indexed:
-        st.info("Build the index first (sidebar → **Build Index**).")
+        st.info("Upload documents and click **Build Index** in the sidebar.")
     else:
         chosen_doc = st.selectbox("Select document", list(st.session_state.preproc_steps.keys()))
         steps = st.session_state.preproc_steps[chosen_doc]
 
-        col_a, col_b = st.columns(2)
-        with col_a:
-            st.markdown("**Original tokens** (first 50)")
-            st.write(steps["original_tokens"][:50])
+        # ── Step-by-step pipeline ─────────────────────────────────────────────
+        st.markdown("### Step-by-Step Pipeline")
 
-            if do_lower:
-                st.markdown("**After lowercase**")
-                st.write(steps["after_lowercase"][:50])
+        with st.expander("Step 1 — Tokenization (raw tokens)", expanded=True):
+            st.write(steps["original_tokens"][:80])
+            st.caption(f"Total raw tokens: {len(steps['original_tokens'])}")
 
-        with col_b:
-            if do_sw:
-                st.markdown("**After stop-word removal**")
-                st.write(steps["after_stopword_removal"][:50])
+        with st.expander("Step 2 — Hyphen Handling", expanded=True):
+            before = [t for t in steps["original_tokens"] if "-" in t]
+            after_hyph = steps["after_hyphen_handling"]
+            if before:
+                st.markdown("**Hyphenated tokens found (before):**")
+                st.write(before[:20])
+            else:
+                st.write("No hyphenated tokens found in this document.")
+            st.markdown("**After hyphen handling (first 80 tokens):**")
+            st.write(after_hyph[:80])
 
+        with st.expander("Step 3 — Lowercasing", expanded=True):
+            st.write(steps["after_lowercase"][:80])
+
+        with st.expander("Step 4 — Stop Word Removal", expanded=True):
+            removed = [t for t in steps["after_lowercase"]
+                       if t in STOP_WORDS]
+            st.caption(f"Stop words removed: {len(removed)}  |  "
+                       f"Tokens remaining: {len(steps['after_stopword_removal'])}")
+            st.write(steps["after_stopword_removal"][:80])
+
+        with st.expander("Step 5 — Stemming / Lemmatization", expanded=True):
             if do_stem:
-                st.markdown("**After stemming**")
-                st.write(steps["after_stemming"][:50])
+                st.markdown("**After Stemming (Porter Stemmer):**")
+                st.write(steps["after_stemming"][:80])
+            elif do_lemma:
+                st.markdown("**After Lemmatization:**")
+                st.write(steps["after_lemmatization"][:80])
+            else:
+                st.info("Enable Stemming or Lemmatization in the sidebar to see output here.")
+
+        with st.expander("Step 6 — Inverted Index (from final tokens)", expanded=False):
+            idx = build_inverted_index({chosen_doc: steps["final_tokens"]})
+            st.caption(f"Vocabulary size for this document: {len(idx)} unique terms")
+            for term, postings in list(idx.items())[:40]:
+                positions = postings[chosen_doc]
+                st.write(f"**{term}** → positions {positions[:15]}"
+                         f"{'…' if len(positions) > 15 else ''}")
 
         st.markdown("---")
-        st.markdown(f"**Final token count:** {len(steps['final_tokens'])}  |  "
-                    f"**Unique terms:** {len(set(steps['final_tokens']))}")
-        st.markdown("**Final token list (first 100)**")
-        st.write(steps["final_tokens"][:100])
+        st.markdown(f"**Final token count:** {len(steps['final_tokens'])}  "
+                    f"| **Unique terms:** {len(set(steps['final_tokens']))}")
 
-        st.markdown("**Term frequency (top 20)**")
+        st.markdown("**Top-20 term frequencies**")
         freq = Counter(steps["final_tokens"]).most_common(20)
         st.bar_chart({t: c for t, c in freq})
+
+        # ── Stemming vs Lemmatization Comparison ─────────────────────────────
+        st.markdown("---")
+        st.markdown("### Stemming vs Lemmatization Comparison")
+
+        cmp = st.session_state.stem_vs_lemma[chosen_doc]
+        stem_toks  = cmp["stem_tokens"]
+        lemma_toks = cmp["lemma_tokens"]
+        base_toks  = cmp["stem_after_sw"]   # tokens before either normalisation
+
+        v_base  = len(set(base_toks))
+        v_stem  = len(set(stem_toks))
+        v_lemma = len(set(lemma_toks))
+        stem_red  = round((1 - v_stem  / max(v_base, 1)) * 100, 1)
+        lemma_red = round((1 - v_lemma / max(v_base, 1)) * 100, 1)
+
+        m1, m2, m3 = st.columns(3)
+        m1.metric("Base vocabulary", v_base)
+        m2.metric("After stemming",  v_stem,  delta=f"-{stem_red}%",  delta_color="off")
+        m3.metric("After lemmatization", v_lemma, delta=f"-{lemma_red}%", delta_color="off")
+
+        # side-by-side token samples
+        col_s, col_l = st.columns(2)
+        with col_s:
+            st.markdown("**Stemmed tokens (first 60)**")
+            st.write(stem_toks[:60])
+        with col_l:
+            st.markdown("**Lemmatized tokens (first 60)**")
+            st.write(lemma_toks[:60])
+
+        # word-level diff table
+        st.markdown("**Word-level comparison (where stemming ≠ lemmatization)**")
+        diff_rows = []
+        for orig in base_toks[:200]:
+            s = _stem(orig)
+            l = _lemmatize(orig)
+            if s != l:
+                diff_rows.append({"Original": orig, "Stemmed": s, "Lemmatized": l})
+        seen, unique_rows = set(), []
+        for r in diff_rows:
+            key = r["Original"]
+            if key not in seen:
+                seen.add(key)
+                unique_rows.append(r)
+        if unique_rows:
+            st.table(unique_rows[:20])
+        else:
+            st.write("No differences found for this document.")
+
+        # conclusion
+        st.markdown("#### Conclusion")
+        if stem_red >= lemma_red + 3:
+            verdict = (
+                f"**Stemming** reduces the vocabulary more aggressively "
+                f"({stem_red}% vs {lemma_red}%), which increases recall but risks "
+                f"merging unrelated words into the same stem (over-stemming). "
+                f"**Lemmatization** produces real dictionary words, preserving "
+                f"linguistic accuracy at a smaller reduction ({lemma_red}%). "
+                f"For this dataset, **lemmatization is recommended** when precision "
+                f"matters; use stemming if higher recall is the priority."
+            )
+        else:
+            verdict = (
+                f"Both methods yield similar vocabulary reduction "
+                f"(stemming: {stem_red}%, lemmatization: {lemma_red}%). "
+                f"**Lemmatization is preferred** because it produces valid English words, "
+                f"making the index more interpretable and precise without sacrificing recall."
+            )
+        st.info(verdict)
 
 # ── Tab 3: Index ─────────────────────────────────────────────────────────────
 with tab_idx:
@@ -299,7 +470,9 @@ with tab_idx:
         st.markdown("#### Inverted Index (postings list)")
         search_term = st.text_input("Look up a term in the index")
         if search_term:
-            term = _stem(search_term.lower()) if do_stem else search_term.lower()
+            term = (_stem(search_term.lower()) if do_stem
+                    else _lemmatize(search_term.lower()) if do_lemma
+                    else search_term.lower())
             postings = index.get(term, {})
             if postings:
                 for doc_id, positions in postings.items():
@@ -334,7 +507,9 @@ with tab_search:
             if not query_raw.strip():
                 st.error("Please enter a query.")
             else:
-                q_tokens, _ = preprocess(query_raw, lower=do_lower, remove_sw=do_sw, stem=do_stem)
+                q_tokens, _ = preprocess(query_raw, lower=do_lower, remove_sw=do_sw,
+                                         stem=do_stem, lemmatize=do_lemma,
+                                         handle_hyphens=do_hyphen)
                 st.markdown(f"**Query tokens after preprocessing:** `{q_tokens}`")
 
                 if technique == "TF-IDF / VSM":
